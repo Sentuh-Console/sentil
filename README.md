@@ -9,7 +9,7 @@ Untuk Windows / Windows Server tersedia `sentil.ps1`.
 - 🔒 **Read-only**: tidak mengubah apa pun di server
 - 🙈 **Tidak menampilkan secret**: hanya path dan permission, tidak pernah isi `.env`, key, atau password
 - 📦 **Zero dependency**: cukup `sh`. Tidak perlu install Python, Go, atau Node
-- 🤖 **Siap cron**: mode `--quiet`, exit code 0/1/2, dan notifikasi Telegram
+- 🤖 **Siap cron**: mode `--quiet`, exit code 0/1/2, notifikasi Telegram / WhatsApp / Email
 
 ## Install
 
@@ -41,7 +41,7 @@ sudo sentil scan                          # audit lengkap
 sudo sentil scan ssh ports firewall       # modul tertentu saja
 sudo sentil scan -p 22,80,443,6001        # port publik yang memang diizinkan
 sudo sentil scan -o audit-$(hostname).txt # simpan laporan
-sudo sentil scan --quick --quiet --notify # mode cron: hanya WARN/FAIL + kirim Telegram
+sudo sentil scan --quick --quiet --notify # mode cron: hanya WARN/FAIL + kirim notifikasi
 sentil list                               # daftar modul
 sentil version
 ```
@@ -82,15 +82,32 @@ PASS 24   WARN 6   FAIL 1   Score: 87/100
 
 File: `/etc/sentil/sentil.conf` (dibuat oleh `install.sh` dengan mode 600).
 File ini di-*parse*, tidak pernah dieksekusi. Lihat `sentil.conf.example`.
+Flag CLI selalu menimpa nilai di config. Pakai `-c FILE` atau env `SENTIL_CONFIG` untuk lokasi lain.
+
+## Notifikasi (`--notify`)
 
 ```ini
-ALLOWED_PORTS=22,80,443
-TELEGRAM_BOT_TOKEN=<token dari @BotFather>
-TELEGRAM_CHAT_ID=<chat id / group id>
-NOTIFY_ON=fail        # fail | warn | always
+NOTIFY_CHANNEL=telegram,email   # telegram | whatsapp | email (boleh lebih dari satu)
+NOTIFY_ON=fail                  # fail | warn | always
 ```
 
-Flag CLI selalu menimpa nilai di config. Pakai `-c FILE` atau env `SENTIL_CONFIG` untuk lokasi lain.
+| Channel | Config | Catatan |
+|---|---|---|
+| Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Bot dari @BotFather |
+| WhatsApp | `FONNTE_TOKEN`, `WHATSAPP_TARGET` | Gateway [Fonnte](https://fonnte.com) (tidak resmi), pakai nomor khusus |
+| Email | `SMTP_URL`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`, `MAIL_TO` | SMTP lewat curl, laporan lengkap sebagai lampiran |
+
+> **DigitalOcean memblokir port SMTP 25/465/587.** Pakai provider yang mendukung port 2525
+> (Mailgun, SendGrid, Brevo): `SMTP_URL=smtp://smtp.mailgun.org:2525`. STARTTLS selalu diwajibkan.
+
+Semua token dan password dikirim ke curl lewat stdin, jadi tidak muncul di `ps` atau log proses.
+Kalau config berisi secret tapi bisa dibaca semua user, Sentil memberi FAIL.
+
+Tes notifikasi:
+
+```bash
+sudo sentil scan --quick --quiet --notify
+```
 
 ## Exit code
 
@@ -124,6 +141,7 @@ Setiap cek memakai helper `ok`, `warn`, `bad`, dan `info`. Untuk menambah modul:
 ## Roadmap
 
 - [ ] Output JSON (`--json`) untuk dashboard / S2H
+- [x] Notifikasi Telegram, WhatsApp (Fonnte), Email (SMTP)
 - [ ] Notifikasi Slack / Discord / webhook
 - [ ] `sentil fix`: perbaikan otomatis dengan konfirmasi per langkah
 - [ ] Cek dari luar (port scan eksternal)

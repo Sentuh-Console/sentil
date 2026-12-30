@@ -1,16 +1,37 @@
 # Sentil config - /etc/sentil/sentil.conf
 # Format: KEY=value (one per line). This file is parsed, never executed.
-# Keep it mode 600 when it contains the bot token: sudo chmod 600 /etc/sentil/sentil.conf
+# It holds secrets: keep it mode 600  ->  sudo chmod 600 /etc/sentil/sentil.conf
 
 # Public TCP ports that are expected to be open on this server
 ALLOWED_PORTS=22,80,443
 
-# Telegram notification for `sentil scan --notify`
+# ---------------------------------------------------------------------------
+# Notifications for `sentil scan --notify`
+# ---------------------------------------------------------------------------
+# Channels, comma separated: telegram, whatsapp, email
+NOTIFY_CHANNEL=telegram
+
+# When to send: fail (only FAIL found) | warn (WARN or FAIL) | always
+NOTIFY_ON=fail
+
+# --- Telegram -------------------------------------------------------------
 # 1. Create a bot with @BotFather and copy its token
-# 2. Send a message to the bot (or add it to a group), then get chat_id from:
+# 2. Message the bot (or add it to a group), then get the chat id from:
 #    https://api.telegram.org/bot<TOKEN>/getUpdates
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
 
-# When to send: fail (only FAIL found) | warn (WARN or FAIL) | always
-NOTIFY_ON=fail
+# --- WhatsApp (Fonnte gateway, https://fonnte.com) --------------------------
+# Unofficial gateway: use a dedicated number, not a personal one.
+# Target: phone number (62812xxxx) or WhatsApp group id. Multiple: comma separated.
+FONNTE_TOKEN=
+WHATSAPP_TARGET=
+
+# --- Email (SMTP via curl) ------------------------------------------------
+# DigitalOcean blocks ports 25/465/587: use port 2525 (Mailgun, SendGrid, Brevo).
+# smtp://host:2525  -> STARTTLS (required)     smtps://host:465 -> implicit TLS
+SMTP_URL=smtp://smtp.mailgun.org:2525
+SMTP_USER=
+SMTP_PASS=
+MAIL_FROM=Sentil <sentil@example.com>
+MAIL_TO=devops@example.com

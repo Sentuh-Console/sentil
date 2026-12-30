@@ -13,13 +13,21 @@
 
 set -u
 
-SENTIL_VERSION="0.1.0"
+SENTIL_VERSION="0.1.1"
 
 # Defaults (overridable by config file, then by CLI flags)
 ALLOWED_PORTS="22,80,443"
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
 NOTIFY_ON="fail"            # fail | warn | always
+NOTIFY_CHANNEL="telegram"   # comma list: telegram,whatsapp,email
+FONNTE_TOKEN=""
+WHATSAPP_TARGET=""
+SMTP_URL=""
+SMTP_USER=""
+SMTP_PASS=""
+MAIL_FROM=""
+MAIL_TO=""
 REPORT=""
 COLOR=1
 QUICK=0
@@ -64,7 +72,7 @@ Scan options:
   -c, --config FILE        Config file (default: /etc/sentil/sentil.conf)
   -q, --quick              Skip slow checks (filesystem scans, OS update query)
       --quiet              Only print WARN/FAIL lines and the summary (for cron)
-      --notify             Send the result to Telegram (see config)
+      --notify             Send the result via NOTIFY_CHANNEL (telegram, whatsapp, email)
       --no-color           Disable colored output
 
 Examples:
@@ -93,6 +101,14 @@ load_config() {
       TELEGRAM_BOT_TOKEN) TELEGRAM_BOT_TOKEN=$_val ;;
       TELEGRAM_CHAT_ID) TELEGRAM_CHAT_ID=$_val ;;
       NOTIFY_ON) NOTIFY_ON=$_val ;;
+      NOTIFY_CHANNEL) NOTIFY_CHANNEL=$_val ;;
+      FONNTE_TOKEN) FONNTE_TOKEN=$_val ;;
+      WHATSAPP_TARGET) WHATSAPP_TARGET=$_val ;;
+      SMTP_URL) SMTP_URL=$_val ;;
+      SMTP_USER) SMTP_USER=$_val ;;
+      SMTP_PASS) SMTP_PASS=$_val ;;
+      MAIL_FROM) MAIL_FROM=$_val ;;
+      MAIL_TO) MAIL_TO=$_val ;;
     esac
   done < "$CONFIG_FILE"
 }
@@ -142,6 +158,9 @@ done
 [ -n "$SELECTED" ] || SELECTED=$ALL_MODULES
 
 case "$NOTIFY_ON" in fail|warn|always) ;; *) die "NOTIFY_ON must be fail, warn or always" ;; esac
+for _ch in $(printf '%s' "${NOTIFY_CHANNEL:-telegram}" | tr ',' ' '); do
+  case "$_ch" in telegram|whatsapp|email) ;; *) die "NOTIFY_CHANNEL: unknown channel '$_ch' (telegram, whatsapp, email)" ;; esac
+done
 
 # ----------------------------------------------------------------------------
 # Environment
@@ -176,8 +195,11 @@ WARN=0
 FAIL=0
 CUR_SECTION=""
 
+IS_TTY=0
+[ -t 1 ] && IS_TTY=1
+
 setup_colors() {
-  if [ "$COLOR" = 1 ] && [ -t 1 ]; then
+  if [ "$COLOR" = 1 ] && [ "$IS_TTY" = 1 ]; then
     R=$(printf '\033[31m'); G=$(printf '\033[32m'); Y=$(printf '\033[33m')
     B=$(printf '\033[36m'); BD=$(printf '\033[1m'); N=$(printf '\033[0m')
   else
@@ -241,10 +263,10 @@ check_system() {
     warn "Not running as root: several checks are skipped or approximate" "Re-run with: sudo sentil scan"
   fi
 
-  if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -f "$CONFIG_FILE" ]; then
+  if [ -n "$TELEGRAM_BOT_TOKEN$FONNTE_TOKEN$SMTP_PASS" ] && [ -f "$CONFIG_FILE" ]; then
     _cp=$(perm_of "$CONFIG_FILE")
     if [ -n "$_cp" ] && [ "$(last_digit "$_cp")" != 0 ]; then
-      bad "Config $CONFIG_FILE holds a bot token but is readable by all users ($_cp)" "sudo chmod 600 $CONFIG_FILE"
+      bad "Config $CONFIG_FILE holds secrets but is readable by all users ($_cp)" "sudo chmod 600 $CONFIG_FILE"
     fi
   fi
 
@@ -727,18 +749,22 @@ check_files() {
 # ----------------------------------------------------------------------------
 # 10. Secrets & sensitive files
 # ----------------------------------------------------------------------------
-web_roots() {
-  for d in /var/www /var/www/html /srv/www /usr/share/nginx/html; do
-    [ -d "$d" ] && echo "$d"
-  done
+web_roots() { # document roots that the web server actually serves
+  _found=0
   if [ -d /etc/nginx ]; then
     grep -rhsE '^[[:space:]]*root[[:space:]]+[^;]+' /etc/nginx 2>/dev/null |
-      awk '{gsub(/;/, "", $2); print $2}'
+      awk '{gsub(/;/, "", $2); gsub(/"/, "", $2); print $2}' | grep -v '\$' > "$TMPD/wr_nginx"
+    [ -s "$TMPD/wr_nginx" ] && { cat "$TMPD/wr_nginx"; _found=1; }
   fi
   for d in /etc/apache2 /etc/httpd; do
-    [ -d "$d" ] && grep -rhsiE '^[[:space:]]*DocumentRoot[[:space:]]+' "$d" 2>/dev/null |
-      awk '{gsub(/"/, "", $2); print $2}'
+    [ -d "$d" ] || continue
+    grep -rhsiE '^[[:space:]]*DocumentRoot[[:space:]]+' "$d" 2>/dev/null |
+      awk '{gsub(/"/, "", $2); print $2}' | grep -v '\$' > "$TMPD/wr_apache"
+    [ -s "$TMPD/wr_apache" ] && { cat "$TMPD/wr_apache"; _found=1; }
   done
+  if [ "$_found" = 0 ]; then
+    for d in /var/www/html /usr/share/nginx/html; do [ -d "$d" ] && echo "$d"; done
+  fi
 }
 
 check_secrets() {
@@ -780,10 +806,10 @@ check_secrets() {
       if [ -f "$w/.env" ]; then
         bad "Web root $w contains .env: it may be downloadable" "Point the web root to the public/ folder (Laravel) or deny dotfiles in nginx"
       fi
-      tmo 60 find "$w" -maxdepth 3 \( -name '.git' -o -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.tgz' \) 2>/dev/null | head -5 >> "$TMPD/webexp"
+      tmo 60 find "$w" -maxdepth 2 \( -name '.git' -o -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.tgz' \) 2>/dev/null | head -5 >> "$TMPD/webexp"
     done < "$TMPD/webroots"
     if [ -s "$TMPD/webexp" ]; then
-      warn "Backups/.git inside web roots (may be downloadable): $(head -5 "$TMPD/webexp" | tr '\n' ' ')" "Move them outside the web root, or deny them in the web server config"
+      warn "Backups/.git inside served web roots (may be downloadable): $(head -5 "$TMPD/webexp" | tr '\n' ' ')" "Move them outside the web root, or deny them in the web server config"
     else
       ok "No backups or .git folders found in web roots"
     fi
@@ -809,8 +835,10 @@ check_web_tls() {
       warn "nginx: directory listing enabled (autoindex on)" "Set 'autoindex off;' unless intended"
     fi
   fi
+  APACHE_ON=0
+  for b in apache2ctl apachectl httpd apache2; do has "$b" && APACHE_ON=1; done
   for d in /etc/apache2 /etc/httpd; do
-    [ -d "$d" ] || continue
+    [ "$APACHE_ON" = 1 ] && [ -d "$d" ] || continue
     if grep -rqsiE '^[[:space:]]*ServerTokens[[:space:]]+Prod' "$d"; then
       ok "apache: ServerTokens Prod"
     else
@@ -836,8 +864,14 @@ check_web_tls() {
   fi
 
   le=0
+  : > "$TMPD/serials"
   while IFS= read -r f; do
     [ -r "$f" ] || continue
+    serial=$(openssl x509 -noout -serial -in "$f" 2>/dev/null)
+    if [ -n "$serial" ]; then
+      grep -qxF "$serial" "$TMPD/serials" && continue
+      echo "$serial" >> "$TMPD/serials"
+    fi
     case "$f" in /etc/letsencrypt/*) le=1 ;; esac
     name=$(openssl x509 -noout -subject -in "$f" 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p')
     name=${name:-$f}
@@ -948,21 +982,13 @@ summary() {
   fi
 }
 
-notify() {
-  [ "$NOTIFY" = 1 ] || return 0
-  case "$NOTIFY_ON" in
-    fail) if [ "$FAIL" -eq 0 ]; then echo "Notify: skipped (no FAIL, NOTIFY_ON=fail)"; return 0; fi ;;
-    warn) if [ $((FAIL + WARN)) -eq 0 ]; then echo "Notify: skipped (no WARN/FAIL, NOTIFY_ON=warn)"; return 0; fi ;;
-  esac
-  if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-    echo "sentil: --notify needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in $CONFIG_FILE" >&2
-    return 0
-  fi
-  has curl || { echo "sentil: --notify needs curl" >&2; return 0; }
+# curl config values: escape backslash and double quote
+cfg_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
+build_message() { # -> $TMPD/msg (chat format)
   if [ "$FAIL" -gt 0 ]; then icon="🔴"; elif [ "$WARN" -gt 0 ]; then icon="🟡"; else icon="🟢"; fi
   {
-    printf '🫵 Sentil: %s\n' "$HOST"
+    printf '🫵 *Sentil: %s*\n' "$HOST"
     printf '%s PASS %d | WARN %d | FAIL %d | Score %d/100\n\n' "$icon" "$PASS" "$WARN" "$FAIL" "$SCORE"
     grep '^FAIL|' "$TMPD/findings" | head -10 | awk -F'|' '{print "🔴 [" $2 "] " $3}'
     grep '^WARN|' "$TMPD/findings" | head -10 | awk -F'|' '{print "🟡 [" $2 "] " $3}'
@@ -970,16 +996,103 @@ notify() {
     rest=$(( FAIL + WARN - shown ))
     [ "$rest" -gt 0 ] && printf '... and %d more. Run: sudo sentil scan\n' "$rest"
   } | cut -c1-300 | head -c 3800 > "$TMPD/msg"
+}
 
-  # Token goes through curl's stdin config, so it never shows in `ps`.
-  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" |
+send_telegram() {
+  if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+    echo "sentil: telegram needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in $CONFIG_FILE" >&2; return 1
+  fi
+  sed 's/\*//g' "$TMPD/msg" > "$TMPD/msg_tg"
+  # Secrets go through curl's stdin config, so they never show in `ps`.
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$(cfg_esc "$TELEGRAM_BOT_TOKEN")" |
     curl -sS -m 15 -K - --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
-      --data-urlencode "text@$TMPD/msg" -o "$TMPD/tg" 2>"$TMPD/tgerr"
+      --data-urlencode "text@$TMPD/msg_tg" -o "$TMPD/tg" 2>"$TMPD/tgerr"
   if grep -q '"ok":true' "$TMPD/tg" 2>/dev/null; then
     echo "Notify: sent to Telegram"
   else
-    echo "sentil: Telegram notification failed: $(sed 's/.*"description":"\([^"]*\)".*/\1/' "$TMPD/tg" 2>/dev/null)$(cat "$TMPD/tgerr" 2>/dev/null)" >&2
+    echo "sentil: Telegram failed: $(sed -n 's/.*"description":"\([^"]*\)".*/\1/p' "$TMPD/tg" 2>/dev/null)$(cat "$TMPD/tgerr" 2>/dev/null)" >&2
+    return 1
   fi
+}
+
+send_whatsapp() { # Fonnte gateway
+  if [ -z "$FONNTE_TOKEN" ] || [ -z "$WHATSAPP_TARGET" ]; then
+    echo "sentil: whatsapp needs FONNTE_TOKEN and WHATSAPP_TARGET in $CONFIG_FILE" >&2; return 1
+  fi
+  printf 'url = "https://api.fonnte.com/send"\nheader = "Authorization: %s"\n' "$(cfg_esc "$FONNTE_TOKEN")" |
+    curl -sS -m 20 -K - --data-urlencode "target=$WHATSAPP_TARGET" \
+      --data-urlencode "message@$TMPD/msg" -o "$TMPD/wa" 2>"$TMPD/waerr"
+  if grep -q '"status": *true' "$TMPD/wa" 2>/dev/null; then
+    echo "Notify: sent to WhatsApp"
+  else
+    echo "sentil: WhatsApp failed: $(sed -n 's/.*"reason": *"\([^"]*\)".*/\1/p' "$TMPD/wa" 2>/dev/null)$(cat "$TMPD/waerr" 2>/dev/null)" >&2
+    return 1
+  fi
+}
+
+send_email() { # SMTP via curl (use port 2525 on DigitalOcean)
+  if [ -z "$SMTP_URL" ] || [ -z "$MAIL_FROM" ] || [ -z "$MAIL_TO" ]; then
+    echo "sentil: email needs SMTP_URL, MAIL_FROM and MAIL_TO in $CONFIG_FILE" >&2; return 1
+  fi
+  from_addr=$(printf '%s' "$MAIL_FROM" | sed -n 's/.*<\([^>]*\)>.*/\1/p'); [ -n "$from_addr" ] || from_addr=$MAIL_FROM
+  stamp=$(date '+%Y%m%d-%H%M')
+  bnd="sentil-$stamp-$$"
+  if [ "$FAIL" -gt 0 ]; then st="FAIL $FAIL"; elif [ "$WARN" -gt 0 ]; then st="WARN $WARN"; else st="OK"; fi
+  {
+    printf 'From: %s\n' "$MAIL_FROM"
+    printf 'To: %s\n' "$MAIL_TO"
+    printf 'Subject: [Sentil] %s - %s (score %d/100)\n' "$st" "$HOST" "$SCORE"
+    printf 'Date: %s\n' "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')"
+    printf 'MIME-Version: 1.0\n'
+    printf 'Content-Type: multipart/mixed; boundary="%s"\n\n' "$bnd"
+    printf -- '--%s\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n' "$bnd"
+    sed 's/\*//g' "$TMPD/msg"
+    printf '\nFull report attached.\n-- \nSentil %s\n\n' "$SENTIL_VERSION"
+    printf -- '--%s\nContent-Type: text/plain; charset=UTF-8; name="sentil-%s-%s.txt"\n' "$bnd" "$HOST" "$stamp"
+    printf 'Content-Disposition: attachment; filename="sentil-%s-%s.txt"\nContent-Transfer-Encoding: 8bit\n\n' "$HOST" "$stamp"
+    cut -c1-900 "$TMPD/full.txt"
+    printf '\n--%s--\n' "$bnd"
+  } > "$TMPD/mail.eml"
+
+  set --
+  _old=$IFS; IFS=','
+  for r in $MAIL_TO; do
+    IFS=$_old
+    a=$(printf '%s' "$r" | sed -n 's/.*<\([^>]*\)>.*/\1/p')
+    [ -n "$a" ] || a=$(printf '%s' "$r" | tr -d ' \t')
+    [ -n "$a" ] && set -- "$@" --mail-rcpt "$a"
+    IFS=','
+  done
+  IFS=$_old
+  {
+    [ -n "$SMTP_USER" ] && printf 'user = "%s:%s"\n' "$(cfg_esc "$SMTP_USER")" "$(cfg_esc "$SMTP_PASS")"
+    printf 'url = "%s"\n' "$(cfg_esc "$SMTP_URL")"
+  } | curl -sS -m 30 -K - --ssl-reqd --crlf --mail-from "$from_addr" "$@" \
+        --upload-file "$TMPD/mail.eml" 2>"$TMPD/mailerr"
+  if [ $? -eq 0 ]; then
+    echo "Notify: email sent to $MAIL_TO"
+  else
+    echo "sentil: email failed: $(cat "$TMPD/mailerr")" >&2
+    return 1
+  fi
+}
+
+notify() {
+  [ "$NOTIFY" = 1 ] || return 0
+  case "$NOTIFY_ON" in
+    fail) if [ "$FAIL" -eq 0 ]; then echo "Notify: skipped (no FAIL, NOTIFY_ON=fail)"; return 0; fi ;;
+    warn) if [ $((FAIL + WARN)) -eq 0 ]; then echo "Notify: skipped (no WARN/FAIL, NOTIFY_ON=warn)"; return 0; fi ;;
+  esac
+  has curl || { echo "sentil: --notify needs curl" >&2; return 0; }
+  build_message
+  for ch in $(printf '%s' "${NOTIFY_CHANNEL:-telegram}" | tr ',' ' '); do
+    case "$ch" in
+      telegram) send_telegram ;;
+      whatsapp) send_whatsapp ;;
+      email) send_email ;;
+    esac
+  done
+  return 0
 }
 
 run_module() {
@@ -1007,20 +1120,25 @@ main() {
 
   for m in $SELECTED; do run_module "$m"; done
   summary
-  notify
+  echo "$PASS $WARN $FAIL $SCORE" > "$TMPD/stats"
 
   if [ "$FAIL" -gt 0 ]; then return 2; fi
   if [ "$WARN" -gt 0 ]; then return 1; fi
   return 0
 }
 
+[ -n "$REPORT" ] && COLOR=0
+{ main; echo $? > "$TMPD/rc"; } 2>&1 | tee "$TMPD/full.log"
+rc=$(cat "$TMPD/rc" 2>/dev/null || echo 3)
+read -r PASS WARN FAIL SCORE < "$TMPD/stats" 2>/dev/null || { PASS=0; WARN=0; FAIL=0; SCORE=0; }
+
+ESC=$(printf '\033')
+sed "s/${ESC}\[[0-9;]*m//g" "$TMPD/full.log" > "$TMPD/full.txt"
+
 if [ -n "$REPORT" ]; then
-  COLOR=0
-  { main; echo $? > "$TMPD/rc"; } 2>&1 | tee "$REPORT"
-  rc=$(cat "$TMPD/rc" 2>/dev/null || echo 0)
-  echo "Report saved to: $REPORT"
-  exit "$rc"
-else
-  main
-  exit $?
+  ( umask 077; cp "$TMPD/full.txt" "$REPORT" ) && chmod 600 "$REPORT" 2>/dev/null
+  echo "Report saved to: $REPORT (mode 600)"
 fi
+
+notify
+exit "$rc"

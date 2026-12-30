@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.1 - 2026-12-30
+
+Added
+- Notification channels: `NOTIFY_CHANNEL=telegram,whatsapp,email`
+  - WhatsApp via Fonnte gateway (`FONNTE_TOKEN`, `WHATSAPP_TARGET`)
+  - Email via SMTP using curl (`SMTP_URL`, ...), full report attached; works on
+    DigitalOcean through port 2525
+- Report files (`-o`) are written with mode 600
+
+Fixed
+- Same TLS certificate listed twice (cert.pem + fullchain.pem): deduplicated by serial
+- Apache warning shown when Apache is not installed (only config folder left)
+- `.git`/backups flagged outside the served root (e.g. Laravel project root when
+  nginx serves `public/`): now only checks the roots nginx/apache actually serve
+
 ## 0.1.0 - 2026-12-30
 
 First release.
