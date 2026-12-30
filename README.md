@@ -42,6 +42,7 @@ sudo sentil scan ssh ports firewall       # modul tertentu saja
 sudo sentil scan -p 22,80,443,6001        # port publik yang memang diizinkan
 sudo sentil scan -o audit-$(hostname).txt # simpan laporan
 sudo sentil scan --quick --quiet --notify # mode cron: hanya WARN/FAIL + kirim notifikasi
+sudo sentil scan --json                   # output JSON (dashboard / CI)
 sentil list                               # daftar modul
 sentil version
 ```
@@ -67,11 +68,11 @@ PASS 24   WARN 6   FAIL 1   Score: 87/100
 | `system` | Info host, akses root, reboot tertunda |
 | `updates` | Update (security) yang tertunda, auto-update |
 | `users` | UID 0 selain root, password kosong, sudo NOPASSWD, grup docker |
-| `ssh` | PermitRootLogin, PasswordAuthentication, MaxAuthTries, permission `authorized_keys` |
+| `ssh` | PermitRootLogin, PasswordAuthentication, MaxAuthTries, permission `authorized_keys`, admin tanpa SSH key (risiko kekunci) |
 | `firewall` | ufw / firewalld / iptables / nftables / pf |
 | `ports` | Service yang listen di interface publik (DB/Redis/dll = FAIL) |
 | `containers` | Port Docker/Podman di `0.0.0.0`, `--privileged`, mount `docker.sock` |
-| `bruteforce` | fail2ban / CrowdSec / sshguard |
+| `bruteforce` | fail2ban / CrowdSec / sshguard, jumlah login SSH gagal 24 jam + IP teratas |
 | `files` | Permission `/etc/shadow`, `/etc/sudoers`, file world-writable |
 | `secrets` | `.env` & private key yang bisa dibaca semua user, `.git`/backup di web root |
 | `web` | nginx/apache (server_tokens, TLS lama, autoindex), expiry sertifikat & auto-renew |
@@ -109,6 +110,30 @@ Tes notifikasi:
 sudo sentil scan --quick --quiet --notify
 ```
 
+## Output JSON
+
+```bash
+sudo sentil scan --json                          # ke stdout
+sudo sentil scan --json -o /var/log/sentil/latest.json
+```
+
+```json
+{
+  "tool": "sentil", "version": "0.2.0", "host": "poc-sentuh-qms",
+  "os": "Ubuntu 24.04.4 LTS", "timestamp": "2026-12-30T09:00:00Z", "root": true,
+  "allowed_ports": "22,80,443",
+  "summary": {"pass": 44, "warn": 9, "fail": 4, "score": 84},
+  "findings": [
+    {"level": "FAIL", "module": "ssh", "section": "SSH server",
+     "message": "Password login is enabled (PasswordAuthentication yes)",
+     "hint": "Set 'PasswordAuthentication no' AFTER confirming key login works"}
+  ]
+}
+```
+
+`level`: `PASS` | `WARN` | `FAIL` | `INFO`. Di mode `--json`, stdout hanya berisi JSON;
+pesan lain (notifikasi, path report) ke stderr.
+
 ## Exit code
 
 | Code | Arti |
@@ -140,7 +165,8 @@ Setiap cek memakai helper `ok`, `warn`, `bad`, dan `info`. Untuk menambah modul:
 
 ## Roadmap
 
-- [ ] Output JSON (`--json`) untuk dashboard / S2H
+- [x] Output JSON (`--json`)
+- [ ] Integrasi dashboard S2H (kirim JSON ke API)
 - [x] Notifikasi Telegram, WhatsApp (Fonnte), Email (SMTP)
 - [ ] Notifikasi Slack / Discord / webhook
 - [ ] `sentil fix`: perbaikan otomatis dengan konfirmasi per langkah

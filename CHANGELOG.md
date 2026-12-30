@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 - 2026-12-30
+
+Added
+- `--json`: machine-readable output (summary + every finding with module, message, hint)
+- `bruteforce`: counts failed SSH logins in the last 24h (journald or auth.log) and
+  shows the top source IPs; WARN when attacks happen while password login is on
+- `bruteforce`: shows how many IPs fail2ban currently bans
+- `ssh`: WARN for admin users (sudo/wheel/admin) without an SSH key while password
+  login is on, so disabling it would lock them out
+
+Fixed
+- `install.sh` via `curl | sh` could install a stale `sentil` file from the current
+  directory instead of downloading the latest one
+
 ## 0.1.1 - 2026-12-30
 
 Added
