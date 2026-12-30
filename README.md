@@ -20,6 +20,7 @@ git clone https://github.com/Sentuh-Console/sentil.git
 cd sentil
 sudo sh install.sh            # install CLI + config
 sudo sh install.sh --cron     # + scan harian otomatis jam 07:17
+sudo sh install.sh --cron-at=08:00   # scan harian di jam pilihan (waktu server)
 ```
 
 Dari GitHub langsung (kalau repo public):
