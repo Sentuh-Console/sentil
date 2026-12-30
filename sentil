@@ -1,0 +1,1026 @@
+#!/bin/sh
+# =============================================================================
+#  Sentil - nyentil server lo sebelum dibobol.
+#  Read-only security audit CLI for Linux, macOS and *BSD (POSIX sh).
+#
+#  - READ-ONLY: changes nothing on the host, only reads config and status.
+#  - Never prints secrets (passwords, keys, .env contents): only paths and modes.
+#  - Single file, no dependencies: bash, dash, ash (Alpine/BusyBox), macOS sh.
+#
+#  https://github.com/Sentuh-Console/sentil
+#  Windows: use sentil.ps1
+# =============================================================================
+
+set -u
+
+SENTIL_VERSION="0.1.0"
+
+# Defaults (overridable by config file, then by CLI flags)
+ALLOWED_PORTS="22,80,443"
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+NOTIFY_ON="fail"            # fail | warn | always
+REPORT=""
+COLOR=1
+QUICK=0
+QUIET=0
+NOTIFY=0
+CONFIG_FILE="${SENTIL_CONFIG:-/etc/sentil/sentil.conf}"
+SELECTED=""
+
+ALL_MODULES="system updates users ssh firewall ports containers bruteforce files secrets web kernel macos"
+
+module_desc() {
+  case "$1" in
+    system)     echo "Host info, root check, pending reboot" ;;
+    updates)    echo "Pending (security) updates, automatic updates" ;;
+    users)      echo "UID 0, empty passwords, sudo/NOPASSWD, docker group" ;;
+    ssh)        echo "sshd config, authorized_keys permissions" ;;
+    firewall)   echo "ufw/firewalld/iptables/nftables/pf status" ;;
+    ports)      echo "Services listening on public interfaces" ;;
+    containers) echo "Docker/Podman published ports, privileged, docker.sock" ;;
+    bruteforce) echo "fail2ban / CrowdSec / sshguard" ;;
+    files)      echo "Critical file permissions, world-writable files" ;;
+    secrets)    echo ".env & private keys readable by all, backups in web roots" ;;
+    web)        echo "nginx/apache hardening, TLS certificate expiry & renewal" ;;
+    kernel)     echo "sysctl hardening, NTP sync, auditd" ;;
+    macos)      echo "SIP, Gatekeeper, FileVault (macOS only)" ;;
+  esac
+}
+
+usage() {
+  cat <<EOF
+Sentil $SENTIL_VERSION - nyentil server lo sebelum dibobol
+
+Usage:
+  sentil scan [MODULE...] [options]   Run the audit (all modules by default)
+  sentil list                         List available modules
+  sentil version                      Show version
+  sentil help                         Show this help
+
+Scan options:
+  -p, --allow-ports LIST   Public TCP ports that are expected (default: 22,80,443)
+  -o, --output FILE        Also write the report to FILE (no colors)
+  -c, --config FILE        Config file (default: /etc/sentil/sentil.conf)
+  -q, --quick              Skip slow checks (filesystem scans, OS update query)
+      --quiet              Only print WARN/FAIL lines and the summary (for cron)
+      --notify             Send the result to Telegram (see config)
+      --no-color           Disable colored output
+
+Examples:
+  sudo sentil scan
+  sudo sentil scan ssh ports firewall
+  sudo sentil scan -p 22,80,443,6001 -o audit.txt
+  sudo sentil scan --quick --quiet --notify     # daily cron job
+
+Exit code: 0 = all PASS, 1 = WARN found, 2 = FAIL found, 3 = usage/OS error
+EOF
+}
+
+die() { echo "sentil: $*" >&2; exit 3; }
+
+# Safe config loader: KEY=value lines, known keys only, never executed.
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  [ -r "$CONFIG_FILE" ] || { echo "sentil: cannot read $CONFIG_FILE (try sudo)" >&2; return 0; }
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in ''|'#'*) continue ;; esac
+    _key=${_line%%=*}; _val=${_line#*=}
+    _key=$(printf '%s' "$_key" | tr -d ' \t')
+    _val=$(printf '%s' "$_val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")
+    case "$_key" in
+      ALLOWED_PORTS) ALLOWED_PORTS=$_val ;;
+      TELEGRAM_BOT_TOKEN) TELEGRAM_BOT_TOKEN=$_val ;;
+      TELEGRAM_CHAT_ID) TELEGRAM_CHAT_ID=$_val ;;
+      NOTIFY_ON) NOTIFY_ON=$_val ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
+CMD="${1:-help}"
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+  help|-h|--help) usage; exit 0 ;;
+  version|-v|--version) echo "sentil $SENTIL_VERSION"; exit 0 ;;
+  list)
+    for m in $ALL_MODULES; do printf '  %-11s %s\n' "$m" "$(module_desc "$m")"; done
+    exit 0 ;;
+  scan) ;;
+  *) echo "sentil: unknown command '$CMD'" >&2; usage >&2; exit 3 ;;
+esac
+
+# Pre-pass for --config so that CLI flags override config values
+_i=0
+for _a in "$@"; do
+  if [ "$_i" = 1 ]; then CONFIG_FILE=$_a; _i=0; continue; fi
+  case "$_a" in -c|--config) _i=1 ;; esac
+done
+load_config
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--allow-ports) [ $# -ge 2 ] || die "missing value for $1"; ALLOWED_PORTS=$2; shift 2 ;;
+    -o|--output)      [ $# -ge 2 ] || die "missing value for $1"; REPORT=$2; shift 2 ;;
+    -c|--config)      [ $# -ge 2 ] || die "missing value for $1"; shift 2 ;;
+    -q|--quick) QUICK=1; shift ;;
+    --quiet) QUIET=1; shift ;;
+    --notify) NOTIFY=1; shift ;;
+    --no-color) COLOR=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option '$1' (see: sentil help)" ;;
+    *)
+      _found=0
+      for m in $ALL_MODULES; do [ "$m" = "$1" ] && _found=1; done
+      [ "$_found" = 1 ] || die "unknown module '$1' (see: sentil list)"
+      SELECTED="$SELECTED $1"; shift ;;
+  esac
+done
+[ -n "$SELECTED" ] || SELECTED=$ALL_MODULES
+
+case "$NOTIFY_ON" in fail|warn|always) ;; *) die "NOTIFY_ON must be fail, warn or always" ;; esac
+
+# ----------------------------------------------------------------------------
+# Environment
+# ----------------------------------------------------------------------------
+TMPD=$(mktemp -d 2>/dev/null || mktemp -d -t sentil)
+trap 'rm -rf "$TMPD"' EXIT INT TERM
+: > "$TMPD/findings"
+
+OS_KERNEL=$(uname -s)
+case "$OS_KERNEL" in
+  Linux) OS=linux ;;
+  Darwin) OS=macos ;;
+  FreeBSD|OpenBSD|NetBSD|DragonFly) OS=bsd ;;
+  *) OS=other ;;
+esac
+[ "$OS" = other ] && die "unsupported OS: $OS_KERNEL (on Windows use sentil.ps1)"
+
+if [ -r /etc/os-release ]; then
+  DISTRO=$( . /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}" )
+elif [ "$OS" = macos ]; then
+  DISTRO="macOS $(sw_vers -productVersion 2>/dev/null)"
+else
+  DISTRO="$OS_KERNEL $(uname -r)"
+fi
+
+HOST=$(hostname 2>/dev/null || uname -n)
+IS_ROOT=0
+[ "$(id -u)" -eq 0 ] && IS_ROOT=1
+
+PASS=0
+WARN=0
+FAIL=0
+CUR_SECTION=""
+
+setup_colors() {
+  if [ "$COLOR" = 1 ] && [ -t 1 ]; then
+    R=$(printf '\033[31m'); G=$(printf '\033[32m'); Y=$(printf '\033[33m')
+    B=$(printf '\033[36m'); BD=$(printf '\033[1m'); N=$(printf '\033[0m')
+  else
+    R=""; G=""; Y=""; B=""; BD=""; N=""
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# Output helpers
+# ----------------------------------------------------------------------------
+_tag() { [ "$QUIET" = 1 ] && printf '(%s) ' "$CUR_SECTION"; }
+ok()   { PASS=$((PASS + 1)); [ "$QUIET" = 1 ] && return 0; printf '%s[PASS]%s %s\n' "$G" "$N" "$1"; }
+warn() { WARN=$((WARN + 1)); echo "WARN|$CUR_SECTION|$1" >> "$TMPD/findings"
+         printf '%s[WARN]%s %s%s\n' "$Y" "$N" "$(_tag)" "$1"
+         if [ -n "${2:-}" ]; then printf '       -> %s\n' "$2"; fi; }
+bad()  { FAIL=$((FAIL + 1)); echo "FAIL|$CUR_SECTION|$1" >> "$TMPD/findings"
+         printf '%s[FAIL]%s %s%s\n' "$R" "$N" "$(_tag)" "$1"
+         if [ -n "${2:-}" ]; then printf '       -> %s\n' "$2"; fi; }
+info() { [ "$QUIET" = 1 ] && return 0; printf '%s[INFO]%s %s\n' "$B" "$N" "$1"; }
+section() { CUR_SECTION=$1; [ "$QUIET" = 1 ] && return 0; printf '\n%s== %s ==%s\n' "$BD" "$1" "$N"; }
+
+has() { command -v "$1" >/dev/null 2>&1; }
+num() { _n=$(tr -dc '0-9'); echo "${_n:-0}"; }
+
+# Run a command with a time limit when `timeout` exists
+tmo() { _t=$1; shift; if has timeout; then timeout "$_t" "$@"; else "$@"; fi; }
+
+# Octal permission of a path (GNU stat, then BSD/macOS stat)
+perm_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
+last_digit() { printf '%s' "${1#"${1%?}"}"; }
+group_digit() { _p=${1%?}; printf '%s' "${_p#"${_p%?}"}"; }
+
+# Lines formatted as LEVEL|message|hint -> report
+emit() {
+  while IFS='|' read -r _lvl _msg _hint; do
+    case "$_lvl" in
+      PASS) ok "$_msg" ;;
+      WARN) warn "$_msg" "$_hint" ;;
+      FAIL) bad "$_msg" "$_hint" ;;
+      INFO) info "$_msg" ;;
+    esac
+  done < "$1"
+}
+
+svc_active() { # systemd unit active?
+  has systemctl && systemctl is-active --quiet "$1" 2>/dev/null
+}
+
+# ----------------------------------------------------------------------------
+# 1. System
+# ----------------------------------------------------------------------------
+check_system() {
+  section "System"
+  info "Host: $(hostname 2>/dev/null || uname -n)"
+  info "OS: $DISTRO ($OS_KERNEL $(uname -r), $(uname -m))"
+  if has uptime; then info "Uptime: $(uptime | sed 's/^ *//')"; fi
+
+  if [ "$IS_ROOT" = 1 ]; then
+    ok "Running as root: all checks enabled"
+  else
+    warn "Not running as root: several checks are skipped or approximate" "Re-run with: sudo sentil scan"
+  fi
+
+  if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -f "$CONFIG_FILE" ]; then
+    _cp=$(perm_of "$CONFIG_FILE")
+    if [ -n "$_cp" ] && [ "$(last_digit "$_cp")" != 0 ]; then
+      bad "Config $CONFIG_FILE holds a bot token but is readable by all users ($_cp)" "sudo chmod 600 $CONFIG_FILE"
+    fi
+  fi
+
+  if [ -f /var/run/reboot-required ]; then
+    warn "Reboot required to finish installing updates" "Schedule a reboot during a maintenance window"
+  elif has needs-restarting; then
+    needs-restarting -r >/dev/null 2>&1
+    if [ $? -eq 1 ]; then
+      warn "Reboot required to finish installing updates" "Schedule a reboot during a maintenance window"
+    fi
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 2. Updates
+# ----------------------------------------------------------------------------
+check_updates() {
+  section "Package updates"
+  total=""; sec=""; upcmd=""
+
+  if has apt-get; then
+    apt list --upgradable 2>/dev/null > "$TMPD/apt"
+    total=$(grep -c 'upgradable' "$TMPD/apt" | num)
+    sec=$(grep -c -- '-security' "$TMPD/apt" | num)
+    upcmd="sudo apt update && sudo apt upgrade"
+    info "apt: based on local cache (run 'sudo apt update' first for fresh results)"
+  elif has dnf || has yum; then
+    pm=dnf; has dnf || pm=yum
+    if [ "$QUICK" = 1 ]; then
+      info "Skipped $pm update query (--quick)"
+    else
+      total=$($pm -q check-update 2>/dev/null | grep -c '^[[:alnum:]]' | num)
+      sec=$($pm -q updateinfo list --security 2>/dev/null | grep -c '[[:alnum:]]' | num)
+    fi
+    upcmd="sudo $pm upgrade"
+  elif has zypper; then
+    total=$(zypper -q -n lu 2>/dev/null | grep -c '^v ' | num)
+    sec=$(zypper -q -n lp -g security 2>/dev/null | grep -c '| security' | num)
+    upcmd="sudo zypper update"
+  elif has apk; then
+    total=$(apk list -u 2>/dev/null | grep -c . | num)
+    upcmd="sudo apk upgrade"
+  elif has checkupdates; then
+    total=$(checkupdates 2>/dev/null | grep -c . | num)
+    upcmd="sudo pacman -Syu"
+  elif [ "$OS" = bsd ] && has pkg; then
+    sec=$(pkg audit -q 2>/dev/null | grep -c . | num)
+    total=$sec
+    upcmd="sudo pkg upgrade && sudo freebsd-update fetch install"
+  elif [ "$OS" = macos ]; then
+    if [ "$QUICK" = 1 ]; then
+      info "Skipped softwareupdate query (--quick)"
+    else
+      softwareupdate -l > "$TMPD/swu" 2>&1
+      total=$(grep -c '^\* Label:' "$TMPD/swu" | num)
+      sec=$(grep -ci 'security' "$TMPD/swu" | num)
+    fi
+    upcmd="softwareupdate -ia"
+  fi
+
+  if [ -z "$total" ]; then
+    info "Update status not determined"
+  elif [ "${sec:-0}" -gt 0 ]; then
+    bad "$sec security update(s) pending ($total total)" "$upcmd"
+  elif [ "$total" -gt 0 ]; then
+    warn "$total update(s) pending" "$upcmd"
+  else
+    ok "No pending updates found"
+  fi
+
+  # Automatic security updates
+  if has apt-get; then
+    if dpkg -s unattended-upgrades >/dev/null 2>&1 &&
+       grep -qs 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades; then
+      ok "Automatic security updates enabled (unattended-upgrades)"
+    else
+      warn "Automatic security updates not enabled" "sudo apt install unattended-upgrades && sudo dpkg-reconfigure -plow unattended-upgrades"
+    fi
+  elif has dnf; then
+    if has systemctl && systemctl is-enabled dnf-automatic.timer dnf-automatic-install.timer 2>/dev/null | grep -q '^enabled'; then
+      ok "Automatic updates enabled (dnf-automatic)"
+    else
+      warn "Automatic updates not enabled" "sudo dnf install dnf-automatic && sudo systemctl enable --now dnf-automatic-install.timer"
+    fi
+  elif [ "$OS" = macos ]; then
+    v=$(defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null)
+    if [ "$v" = 1 ]; then ok "Automatic macOS updates enabled"
+    else warn "Automatic macOS updates not enabled" "System Settings > General > Software Update > Automatic Updates"; fi
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 3. Users & privileges
+# ----------------------------------------------------------------------------
+check_users() {
+  section "Users & privileges"
+
+  if [ "$OS" = macos ]; then
+    admins=$(dscl . -read /Groups/admin GroupMembership 2>/dev/null | cut -d: -f2- | sed 's/^ *//')
+    info "Admin users: ${admins:-unknown}"
+    return 0
+  fi
+
+  uid0=$(awk -F: '$3==0 && $1!="root" {printf "%s ", $1}' /etc/passwd)
+  if [ -n "$uid0" ]; then
+    bad "Non-root accounts with UID 0: $uid0" "Remove these accounts or change their UID"
+  else
+    ok "Only root has UID 0"
+  fi
+
+  shadow=/etc/shadow; [ "$OS" = bsd ] && shadow=/etc/master.passwd
+  if [ "$IS_ROOT" = 1 ] && [ -r "$shadow" ]; then
+    empty=$(awk -F: '$2=="" {printf "%s ", $1}' "$shadow")
+    if [ -n "$empty" ]; then
+      bad "Accounts with EMPTY password: $empty" "sudo passwd -l <user>  (lock) or set a password"
+    else
+      ok "No accounts with empty passwords"
+    fi
+  else
+    info "Skipped empty-password check (needs root)"
+  fi
+
+  login=$(awk -F: '$7 !~ /(nologin|false|sync|shutdown|halt)$/ {printf "%s ", $1}' /etc/passwd)
+  info "Accounts with a login shell: ${login:-none}"
+
+  for g in sudo wheel admin; do
+    m=$(awk -F: -v g="$g" '$1==g {print $4}' /etc/group)
+    [ -n "$m" ] && info "Group '$g' (admin rights): $m"
+  done
+
+  dm=$(awk -F: '$1=="docker" {print $4}' /etc/group)
+  if [ -n "$dm" ]; then
+    warn "Members of group 'docker' are effectively root: $dm" "Only keep trusted admins in the docker group"
+  fi
+
+  if [ "$IS_ROOT" = 1 ]; then
+    np=$(grep -rhsE '^[^#].*NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -c . | num)
+    if [ "$np" -gt 0 ]; then
+      warn "$np sudoers rule(s) allow sudo WITHOUT password (NOPASSWD)" "Review /etc/sudoers.d/* (cloud images often add one for the default user)"
+    else
+      ok "No NOPASSWD sudo rules"
+    fi
+  fi
+
+  if has who; then
+    info "Sessions now: $(who | awk '{printf "%s(%s) ", $1, $2}')"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 4. SSH
+# ----------------------------------------------------------------------------
+SSHD_CFG=""
+ssh_opt() { # $1 = lowercase option name -> prints lowercase value
+  if [ -n "$SSHD_CFG" ]; then
+    printf '%s\n' "$SSHD_CFG" | awk -v k="$1" '$1==k {print tolower($2); exit}'
+  else
+    _files=""
+    for _f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do
+      [ -r "$_f" ] && _files="$_files $_f"
+    done
+    # shellcheck disable=SC2086
+    [ -n "$_files" ] && cat $_files 2>/dev/null |
+      awk -v k="$1" 'tolower($1)==k {print tolower($2); exit}'
+  fi
+}
+
+check_ssh() {
+  section "SSH server"
+  SSHD_BIN=$(command -v sshd 2>/dev/null)
+  [ -z "$SSHD_BIN" ] && [ -x /usr/sbin/sshd ] && SSHD_BIN=/usr/sbin/sshd
+  if [ -z "$SSHD_BIN" ]; then
+    info "sshd not installed"
+    return 0
+  fi
+
+  [ "$IS_ROOT" = 1 ] && SSHD_CFG=$("$SSHD_BIN" -T 2>/dev/null)
+  if [ -n "$SSHD_CFG" ]; then
+    info "Using effective config (sshd -T)"
+  else
+    info "Using config files (approximate; run as root for exact values)"
+  fi
+
+  v=$(ssh_opt port); info "SSH port: ${v:-22}"
+
+  v=$(ssh_opt permitrootlogin); v=${v:-prohibit-password}
+  case "$v" in
+    no) ok "PermitRootLogin no" ;;
+    yes) bad "Root can log in over SSH with a password (PermitRootLogin yes)" "Set 'PermitRootLogin no' and log in as a normal user + sudo" ;;
+    *) warn "Root can log in over SSH with a key (PermitRootLogin $v)" "Set 'PermitRootLogin no' if root SSH is not needed" ;;
+  esac
+
+  v=$(ssh_opt passwordauthentication); v=${v:-yes}
+  if [ "$v" = yes ]; then
+    bad "Password login is enabled (PasswordAuthentication yes)" "Set 'PasswordAuthentication no' AFTER confirming key login works (keep a session open)"
+  else
+    ok "PasswordAuthentication no"
+  fi
+
+  v=$(ssh_opt permitemptypasswords)
+  [ "$v" = yes ] && bad "PermitEmptyPasswords yes" "Set 'PermitEmptyPasswords no'"
+
+  kbd=$(ssh_opt kbdinteractiveauthentication); [ -z "$kbd" ] && kbd=$(ssh_opt challengeresponseauthentication)
+  pam=$(ssh_opt usepam)
+  if [ "${kbd:-no}" = yes ] && [ "${pam:-no}" = yes ]; then
+    warn "KbdInteractiveAuthentication yes with UsePAM: password login may still work" "Set 'KbdInteractiveAuthentication no'"
+  fi
+
+  v=$(ssh_opt maxauthtries); v=${v:-6}
+  if [ "$v" -gt 4 ] 2>/dev/null; then
+    warn "MaxAuthTries $v (allows many guesses per connection)" "Set 'MaxAuthTries 3'"
+  else
+    ok "MaxAuthTries $v"
+  fi
+
+  v=$(ssh_opt x11forwarding)
+  [ "$v" = yes ] && warn "X11Forwarding yes" "Set 'X11Forwarding no' on servers"
+
+  if [ -n "$(ssh_opt allowusers)$(ssh_opt allowgroups)" ]; then
+    ok "SSH access restricted with AllowUsers/AllowGroups"
+  else
+    info "No AllowUsers/AllowGroups set (any valid account may log in)"
+  fi
+
+  # authorized_keys
+  for h in /root /home/* /Users/*; do
+    [ -d "$h/.ssh" ] || continue
+    p=$(perm_of "$h/.ssh")
+    if [ -n "$p" ] && [ "$(last_digit "$p")" != 0 ]; then
+      warn "$h/.ssh is accessible by other users ($p)" "chmod 700 $h/.ssh"
+    fi
+    ak="$h/.ssh/authorized_keys"
+    [ -f "$ak" ] || continue
+    n=$(grep -c '^[^#[:space:]]' "$ak" 2>/dev/null)
+    info "$ak: ${n:-?} key(s)"
+    p=$(perm_of "$ak")
+    case "$(group_digit "$p")$(last_digit "$p")" in
+      *[2367]*) bad "$ak is writable by group/others ($p)" "chmod 600 $ak" ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------------------
+# 5. Firewall
+# ----------------------------------------------------------------------------
+check_firewall() {
+  section "Firewall"
+  active=""
+
+  case "$OS" in
+    linux)
+      if has ufw && [ "$IS_ROOT" = 1 ]; then
+        ufw status verbose > "$TMPD/ufw" 2>/dev/null
+        if grep -q 'Status: active' "$TMPD/ufw"; then
+          active="ufw"
+          if grep -q 'allow (incoming)' "$TMPD/ufw"; then
+            warn "ufw default policy ALLOWS incoming traffic" "sudo ufw default deny incoming"
+          fi
+        fi
+      fi
+      if [ -z "$active" ] && has firewall-cmd; then
+        [ "$(firewall-cmd --state 2>/dev/null)" = running ] && active="firewalld"
+      fi
+      if [ -z "$active" ] && [ "$IS_ROOT" = 1 ]; then
+        if has iptables; then
+          iptables -S INPUT > "$TMPD/ipt" 2>/dev/null
+          if grep -qE '^-P INPUT (DROP|REJECT)' "$TMPD/ipt" || grep -q '^-A INPUT' "$TMPD/ipt"; then
+            active="iptables"
+          fi
+        fi
+        if [ -z "$active" ] && has nft; then
+          nft list ruleset 2>/dev/null | grep -q 'hook input.*policy drop' && active="nftables"
+        fi
+      fi
+      if [ -z "$active" ] && [ "$IS_ROOT" = 0 ]; then
+        info "Firewall state needs root to inspect"
+        return 0
+      fi
+      ;;
+    macos)
+      /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null | grep -qi enabled && active="Application Firewall"
+      pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' && active="${active:+$active + }pf"
+      ;;
+    bsd)
+      pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' && active="pf"
+      [ "$(sysctl -n net.inet.ip.fw.enable 2>/dev/null)" = 1 ] && active="${active:+$active + }ipfw"
+      ;;
+  esac
+
+  if [ -n "$active" ]; then
+    ok "Host firewall active: $active"
+  else
+    bad "No active host firewall detected" "Enable ufw/firewalld/pf, or confirm a cloud firewall (DigitalOcean/AWS SG) protects this host"
+  fi
+
+  if [ "$OS" = linux ] && has docker && [ "$active" = ufw ]; then
+    warn "Docker is installed: published container ports bypass ufw" "Bind container ports to 127.0.0.1 or add a cloud/network firewall"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 6. Listening ports
+# ----------------------------------------------------------------------------
+collect_ports() { # -> "proto addr:port process" lines
+  if [ "$OS" = linux ] && has ss; then
+    for pr in t u; do
+      ss -"${pr}"lnp 2>/dev/null | awk -v proto="$( [ $pr = t ] && echo tcp || echo udp )" '
+        NR>1 { p = (NF>=6 ? $6 : "-"); n = "-"
+               if (match(p, /"[^"]+"/)) n = substr(p, RSTART+1, RLENGTH-2)
+               print proto, $4, n }'
+    done
+  elif [ "$OS" = linux ] && has netstat; then
+    netstat -tlnp 2>/dev/null | awk 'NR>2 { n=$7; sub(/^[0-9]+\//, "", n); print "tcp", $4, n }'
+    netstat -ulnp 2>/dev/null | awk 'NR>2 { n=$6; sub(/^[0-9]+\//, "", n); print "udp", $4, n }'
+  elif [ "$OS" = bsd ] && has sockstat; then
+    sockstat -l -4 -6 2>/dev/null | awk 'NR>1 { pr=$5; sub(/[46]$/, "", pr); print pr, $6, $2 }'
+  elif has lsof; then
+    lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 { print "tcp", $9, $1 }'
+    lsof -nP -iUDP 2>/dev/null | awk 'NR>1 && $9 !~ /->/ { print "udp", $9, $1 }'
+  fi
+}
+
+check_ports() {
+  section "Listening ports"
+  collect_ports > "$TMPD/ports_raw"
+  if [ ! -s "$TMPD/ports_raw" ]; then
+    info "Could not list listening sockets (ss/netstat/lsof/sockstat not available)"
+    return 0
+  fi
+  [ "$IS_ROOT" = 1 ] || info "Process names may be missing without root"
+
+  awk -v allowed="$ALLOWED_PORTS" '
+    BEGIN {
+      n = split(allowed, a, ","); for (i = 1; i <= n; i++) okp[a[i]] = 1
+      n = split("21 23 25 111 135 139 445 873 1433 1521 2049 2375 2376 3306 3389 5432 5672 5900 5984 6379 8086 9000 9001 9042 9092 9200 9300 11211 15672 27017 27018 50070", r, " ")
+      for (i = 1; i <= n; i++) risky[r[i]] = 1
+      n = split("68 123 323 546 5353", u, " "); for (i = 1; i <= n; i++) udpok[u[i]] = 1
+      pub = 0
+    }
+    {
+      proto = $1; lp = $2; proc = $3
+      port = lp; sub(/.*[:.]/, "", port)
+      addr = substr(lp, 1, length(lp) - length(port) - 1)
+      gsub(/^\[|\]$/, "", addr); sub(/%.*/, "", addr)
+      if (port !~ /^[0-9]+$/) next
+      if (addr ~ /^127\./ || addr == "::1" || addr == "localhost") next
+      if (addr ~ /^10\./ || addr ~ /^192\.168\./ || addr ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ || addr ~ /^f[cd]/ || addr ~ /^fe80/) {
+        k = "P" proto port proc
+        if (!(k in seen)) { seen[k] = 1; print "INFO|" toupper(proto) " " port " (" proc ") on private address " addr }
+        next
+      }
+      k = proto port proc; if (k in seen) next; seen[k] = 1
+      where = (addr == "0.0.0.0" || addr == "*" || addr == "::" || addr == "") ? "all interfaces" : addr
+      if (proto == "udp") {
+        if (port in udpok) print "INFO|UDP " port " (" proc ") on " where " (common system service)"
+        else { pub++; print "WARN|UDP " port " (" proc ") listening on " where "|Close it or restrict with the firewall if not needed" }
+        next
+      }
+      pub++
+      if (port in okp)       print "PASS|TCP " port " (" proc ") public on " where ": in allowed list"
+      else if (port in risky) print "FAIL|TCP " port " (" proc ") public on " where ": database/admin service exposed|Bind it to 127.0.0.1 or a private IP and block it in the firewall"
+      else                    print "WARN|TCP " port " (" proc ") public on " where ": not in allowed list|If intended add it with -p; otherwise bind to 127.0.0.1 or firewall it (verify from outside with nmap)"
+    }
+    END { if (pub == 0) print "PASS|No services listening on public interfaces" }
+  ' "$TMPD/ports_raw" > "$TMPD/ports"
+  emit "$TMPD/ports"
+}
+
+# ----------------------------------------------------------------------------
+# 7. Containers
+# ----------------------------------------------------------------------------
+check_containers() {
+  for eng in docker podman; do
+    has "$eng" || continue
+    section "Containers ($eng)"
+    if ! "$eng" info >/dev/null 2>&1; then
+      info "Cannot query $eng (needs root or $eng group)"
+      continue
+    fi
+    "$eng" ps --format '{{.Names}}|{{.Ports}}' > "$TMPD/cps" 2>/dev/null
+    info "$(grep -c . "$TMPD/cps" | num) running container(s)"
+
+    exposed=0
+    while IFS='|' read -r name ports; do
+      case "$ports" in
+        *0.0.0.0:*|*:::*|*'[::]:'*)
+          exposed=1
+          warn "Container '$name' publishes ports on all interfaces: $ports" "Use \"127.0.0.1:HOST:CONTAINER\" in compose/run unless it must be public (Docker bypasses ufw)" ;;
+      esac
+    done < "$TMPD/cps"
+    [ "$exposed" = 0 ] && ok "No container ports published on all interfaces"
+
+    ids=$("$eng" ps -q 2>/dev/null)
+    [ -n "$ids" ] || continue
+    # shellcheck disable=SC2086
+    "$eng" inspect --format '{{.Name}}|{{.HostConfig.Privileged}}|{{range .Mounts}}{{.Source}} {{end}}|{{.HostConfig.NetworkMode}}' $ids > "$TMPD/cins" 2>/dev/null
+    while IFS='|' read -r name priv mounts net; do
+      name=${name#/}
+      if [ "$priv" = true ]; then
+        bad "Container '$name' runs in privileged mode" "Remove --privileged; add only the capabilities it needs"
+      fi
+      case "$mounts" in
+        *docker.sock*) warn "Container '$name' mounts the Docker socket (full host control)" "Avoid mounting /var/run/docker.sock unless strictly required" ;;
+      esac
+      if [ "$net" = host ]; then
+        info "Container '$name' uses host networking (its ports are host ports)"
+      fi
+    done < "$TMPD/cins"
+  done
+}
+
+# ----------------------------------------------------------------------------
+# 8. Brute-force protection
+# ----------------------------------------------------------------------------
+check_bruteforce() {
+  [ "$OS" = linux ] || return 0
+  section "Brute-force protection"
+  if svc_active fail2ban || pgrep -x fail2ban-server >/dev/null 2>&1; then
+    ok "fail2ban is running"
+    if [ "$IS_ROOT" = 1 ] && has fail2ban-client; then
+      j=$(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p')
+      info "fail2ban jails: ${j:-none}"
+    fi
+  elif svc_active crowdsec || pgrep -x crowdsec >/dev/null 2>&1; then
+    ok "CrowdSec is running"
+  elif svc_active sshguard || pgrep -x sshguard >/dev/null 2>&1; then
+    ok "sshguard is running"
+  else
+    warn "No brute-force protection found (fail2ban/CrowdSec/sshguard)" "sudo apt install fail2ban  (enables an sshd jail by default on Debian/Ubuntu)"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 9. File permissions
+# ----------------------------------------------------------------------------
+not_world() { # $1 path, $2 w = not world-writable | rw = no world access
+  [ -e "$1" ] || return 0
+  _p=$(perm_of "$1"); [ -n "$_p" ] || return 0
+  _o=$(last_digit "$_p")
+  if [ "$2" = w ]; then
+    case "$_o" in
+      2|3|6|7) bad "$1 is world-writable ($_p)" "chmod o-w $1" ;;
+      *) ok "$1 not world-writable ($_p)" ;;
+    esac
+  else
+    if [ "$_o" = 0 ]; then ok "$1 not accessible by others ($_p)"
+    else bad "$1 is accessible by all users ($_p)" "chmod o-rwx $1"; fi
+  fi
+}
+
+check_files() {
+  [ "$OS" = macos ] && return 0
+  section "File permissions"
+  not_world /etc/passwd w
+  not_world /etc/group w
+  not_world /etc/shadow rw
+  not_world /etc/gshadow rw
+  not_world /etc/master.passwd rw
+  not_world /etc/sudoers rw
+  not_world /etc/ssh/sshd_config w
+  not_world /etc/crontab w
+
+  if [ "$QUICK" = 1 ]; then info "Skipped filesystem scans (--quick)"; return 0; fi
+
+  tmo 60 find /etc -xdev -type f -perm -0002 2>/dev/null | head -10 > "$TMPD/wwetc"
+  if [ -s "$TMPD/wwetc" ]; then
+    bad "World-writable files in /etc: $(tr '\n' ' ' < "$TMPD/wwetc")" "chmod o-w <file>"
+  else
+    ok "No world-writable files in /etc"
+  fi
+
+  tmo 120 find / -xdev -type d -perm -0002 ! -perm -1000 2>/dev/null | head -10 > "$TMPD/wwdir"
+  if [ -s "$TMPD/wwdir" ]; then
+    warn "World-writable directories without sticky bit: $(tr '\n' ' ' < "$TMPD/wwdir")" "chmod o-w <dir>  or  chmod +t <dir>"
+  else
+    ok "No world-writable directories without sticky bit (root filesystem)"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 10. Secrets & sensitive files
+# ----------------------------------------------------------------------------
+web_roots() {
+  for d in /var/www /var/www/html /srv/www /usr/share/nginx/html; do
+    [ -d "$d" ] && echo "$d"
+  done
+  if [ -d /etc/nginx ]; then
+    grep -rhsE '^[[:space:]]*root[[:space:]]+[^;]+' /etc/nginx 2>/dev/null |
+      awk '{gsub(/;/, "", $2); print $2}'
+  fi
+  for d in /etc/apache2 /etc/httpd; do
+    [ -d "$d" ] && grep -rhsiE '^[[:space:]]*DocumentRoot[[:space:]]+' "$d" 2>/dev/null |
+      awk '{gsub(/"/, "", $2); print $2}'
+  done
+}
+
+check_secrets() {
+  section "Secrets & sensitive files"
+  if [ "$QUICK" = 1 ]; then info "Skipped (--quick)"; return 0; fi
+
+  roots=""
+  for d in /home /root /var/www /srv /opt /Users; do [ -d "$d" ] && roots="$roots $d"; done
+  [ -n "$roots" ] || { info "No common data directories found"; return 0; }
+
+  # shellcheck disable=SC2086
+  tmo 120 find $roots -maxdepth 5 -type f \( -name '.env' -o -name '.env.*' \) -perm -0004 2>/dev/null |
+    grep -Ev '\.(example|sample|dist|template)$' > "$TMPD/envs"
+  n=$(grep -c . "$TMPD/envs" | num)
+  if [ "$n" -gt 0 ]; then
+    warn "$n .env file(s) readable by ALL users (first: $(head -3 "$TMPD/envs" | tr '\n' ' '))" "chmod 600 <file>  (or 640 with the app/web group)"
+  else
+    ok "No world-readable .env files"
+  fi
+
+  # shellcheck disable=SC2086
+  tmo 120 find $roots -maxdepth 5 -type f \( -name 'id_rsa' -o -name 'id_dsa' -o -name 'id_ecdsa' -o -name 'id_ed25519' -o -name '*.key' -o -name '*.pem' \) -perm -0004 2>/dev/null > "$TMPD/keys"
+  : > "$TMPD/keys_priv"
+  while IFS= read -r f; do
+    grep -qs 'PRIVATE KEY-----' "$f" && echo "$f" >> "$TMPD/keys_priv"
+  done < "$TMPD/keys"
+  n=$(grep -c . "$TMPD/keys_priv" | num)
+  if [ "$n" -gt 0 ]; then
+    bad "$n private key file(s) readable by ALL users (first: $(head -3 "$TMPD/keys_priv" | tr '\n' ' '))" "chmod 600 <file>"
+  else
+    ok "No world-readable private keys"
+  fi
+
+  web_roots | sort -u > "$TMPD/webroots"
+  if [ -s "$TMPD/webroots" ]; then
+    : > "$TMPD/webexp"
+    while IFS= read -r w; do
+      [ -d "$w" ] || continue
+      if [ -f "$w/.env" ]; then
+        bad "Web root $w contains .env: it may be downloadable" "Point the web root to the public/ folder (Laravel) or deny dotfiles in nginx"
+      fi
+      tmo 60 find "$w" -maxdepth 3 \( -name '.git' -o -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.tgz' \) 2>/dev/null | head -5 >> "$TMPD/webexp"
+    done < "$TMPD/webroots"
+    if [ -s "$TMPD/webexp" ]; then
+      warn "Backups/.git inside web roots (may be downloadable): $(head -5 "$TMPD/webexp" | tr '\n' ' ')" "Move them outside the web root, or deny them in the web server config"
+    else
+      ok "No backups or .git folders found in web roots"
+    fi
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 11. Web server & TLS
+# ----------------------------------------------------------------------------
+check_web_tls() {
+  section "Web server & TLS"
+
+  if [ -d /etc/nginx ]; then
+    if grep -rqsE '^[[:space:]]*server_tokens[[:space:]]+off' /etc/nginx; then
+      ok "nginx: server_tokens off"
+    else
+      warn "nginx: version is shown in headers/errors" "Add 'server_tokens off;' in the http {} block"
+    fi
+    if grep -rhsE '^[[:space:]]*ssl_protocols' /etc/nginx | grep -qE 'SSLv3|TLSv1([[:space:]]|;)|TLSv1\.1'; then
+      bad "nginx: outdated TLS protocols enabled (SSLv3/TLSv1.0/1.1)" "ssl_protocols TLSv1.2 TLSv1.3;"
+    fi
+    if grep -rqsE '^[[:space:]]*autoindex[[:space:]]+on' /etc/nginx; then
+      warn "nginx: directory listing enabled (autoindex on)" "Set 'autoindex off;' unless intended"
+    fi
+  fi
+  for d in /etc/apache2 /etc/httpd; do
+    [ -d "$d" ] || continue
+    if grep -rqsiE '^[[:space:]]*ServerTokens[[:space:]]+Prod' "$d"; then
+      ok "apache: ServerTokens Prod"
+    else
+      warn "apache: version is shown in headers" "Set 'ServerTokens Prod' and 'ServerSignature Off'"
+    fi
+  done
+
+  if ! has openssl; then info "openssl not found: certificate checks skipped"; return 0; fi
+
+  : > "$TMPD/certs"
+  for f in /etc/letsencrypt/live/*/cert.pem; do [ -e "$f" ] && echo "$f" >> "$TMPD/certs"; done
+  [ -d /etc/nginx ] && grep -rhsE '^[[:space:]]*ssl_certificate[[:space:]]+' /etc/nginx |
+    awk '{gsub(/;/, "", $2); print $2}' >> "$TMPD/certs"
+  sort -u "$TMPD/certs" -o "$TMPD/certs"
+
+  if [ ! -s "$TMPD/certs" ]; then
+    if [ -d /etc/letsencrypt/live ] && [ "$IS_ROOT" = 0 ]; then
+      info "Certificates need root to inspect"
+    else
+      info "No TLS certificates found in standard locations"
+    fi
+    return 0
+  fi
+
+  le=0
+  while IFS= read -r f; do
+    [ -r "$f" ] || continue
+    case "$f" in /etc/letsencrypt/*) le=1 ;; esac
+    name=$(openssl x509 -noout -subject -in "$f" 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p')
+    name=${name:-$f}
+    end=$(openssl x509 -noout -enddate -in "$f" 2>/dev/null | cut -d= -f2)
+    if ! openssl x509 -checkend 0 -noout -in "$f" >/dev/null 2>&1; then
+      bad "Certificate EXPIRED: $name (ended $end)" "Renew now, e.g. sudo certbot renew"
+    elif ! openssl x509 -checkend 1209600 -noout -in "$f" >/dev/null 2>&1; then
+      bad "Certificate expires in < 14 days: $name ($end)" "Check that automatic renewal works: sudo certbot renew --dry-run"
+    elif ! openssl x509 -checkend 2592000 -noout -in "$f" >/dev/null 2>&1; then
+      warn "Certificate expires in < 30 days: $name ($end)" "Normal if auto-renew is set up; verify with certbot renew --dry-run"
+    else
+      ok "Certificate valid: $name (until $end)"
+    fi
+  done < "$TMPD/certs"
+
+  if [ "$le" = 1 ]; then
+    renew=""
+    if has systemctl && systemctl list-timers --all 2>/dev/null | grep -qE 'certbot|acme'; then renew="systemd timer"; fi
+    if [ -z "$renew" ] && grep -rqsE 'certbot|acme\.sh' /etc/cron* /var/spool/cron 2>/dev/null; then renew="cron"; fi
+    if [ -n "$renew" ]; then
+      ok "Automatic certificate renewal found ($renew)"
+    else
+      bad "Let's Encrypt certificates found but no automatic renewal" "Enable certbot.timer or add a cron job; test with sudo certbot renew --dry-run"
+    fi
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 12. Kernel hardening (Linux)
+# ----------------------------------------------------------------------------
+sysctl_chk() { # key expected(alt1|alt2) description
+  _v=$(sysctl -n "$1" 2>/dev/null)
+  [ -n "$_v" ] || return 0
+  _m=0; _old=$IFS; IFS='|'
+  for _e in $2; do [ "$_v" = "$_e" ] && _m=1; done
+  IFS=$_old
+  _rec=${2%%|*}
+  if [ "$_m" = 1 ]; then
+    ok "$1 = $_v ($3)"
+  else
+    warn "$1 = $_v, recommended $_rec ($3)" "echo '$1 = $_rec' | sudo tee -a /etc/sysctl.d/99-hardening.conf && sudo sysctl --system"
+  fi
+}
+
+check_kernel() {
+  [ "$OS" = linux ] || return 0
+  has sysctl || return 0
+  section "Kernel hardening (sysctl)"
+  sysctl_chk kernel.randomize_va_space 2 "full ASLR"
+  sysctl_chk kernel.kptr_restrict "1|2" "hide kernel pointers"
+  sysctl_chk kernel.dmesg_restrict 1 "restrict dmesg to root"
+  sysctl_chk fs.protected_symlinks 1 "symlink attack protection"
+  sysctl_chk fs.protected_hardlinks 1 "hardlink attack protection"
+  sysctl_chk net.ipv4.tcp_syncookies 1 "SYN flood protection"
+  sysctl_chk net.ipv4.conf.all.accept_redirects 0 "ignore ICMP redirects"
+  sysctl_chk net.ipv4.conf.all.send_redirects 0 "do not send ICMP redirects"
+  sysctl_chk net.ipv4.conf.all.accept_source_route 0 "ignore source-routed packets"
+  sysctl_chk net.ipv4.conf.all.rp_filter "1|2" "reverse path filtering"
+  v=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)
+  [ "$v" = 1 ] && info "net.ipv4.ip_forward = 1 (expected when Docker/VPN/routing is used)"
+
+  if has timedatectl; then
+    if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then
+      ok "Clock synchronized (NTP)"
+    else
+      warn "Clock not synchronized: breaks TLS, logs and token expiry" "sudo timedatectl set-ntp true"
+    fi
+  fi
+
+  if svc_active auditd; then
+    ok "auditd is running"
+  else
+    info "auditd not running (optional: detailed audit trail)"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 13. macOS protections
+# ----------------------------------------------------------------------------
+check_macos() {
+  [ "$OS" = macos ] || return 0
+  section "macOS protections"
+  if csrutil status 2>/dev/null | grep -qi enabled; then ok "System Integrity Protection enabled"
+  else bad "System Integrity Protection disabled" "Re-enable from Recovery: csrutil enable"; fi
+  if spctl --status 2>/dev/null | grep -qi 'assessments enabled'; then ok "Gatekeeper enabled"
+  else warn "Gatekeeper disabled" "sudo spctl --master-enable"; fi
+  if fdesetup status 2>/dev/null | grep -qi 'is On'; then ok "FileVault disk encryption on"
+  else warn "FileVault disk encryption off" "System Settings > Privacy & Security > FileVault"; fi
+}
+
+# ----------------------------------------------------------------------------
+# Summary & notification
+# ----------------------------------------------------------------------------
+SCORE=0
+summary() {
+  CUR_SECTION="Summary"
+  printf '\n%s== Summary ==%s\n' "$BD" "$N"
+  total=$((PASS + WARN + FAIL))
+  [ "$total" -gt 0 ] && SCORE=$(( (PASS * 100 + WARN * 50) / total ))
+  printf '%sPASS %d%s   %sWARN %d%s   %sFAIL %d%s   Score: %d/100\n' \
+    "$G" "$PASS" "$N" "$Y" "$WARN" "$N" "$R" "$FAIL" "$N" "$SCORE"
+  if [ "$FAIL" -gt 0 ]; then
+    echo "Fix FAIL items first, then WARN. Re-run 'sentil scan' to verify."
+  elif [ "$WARN" -gt 0 ]; then
+    echo "No critical findings. Review the WARN items."
+  else
+    echo "All checks passed."
+  fi
+}
+
+notify() {
+  [ "$NOTIFY" = 1 ] || return 0
+  case "$NOTIFY_ON" in
+    fail) if [ "$FAIL" -eq 0 ]; then echo "Notify: skipped (no FAIL, NOTIFY_ON=fail)"; return 0; fi ;;
+    warn) if [ $((FAIL + WARN)) -eq 0 ]; then echo "Notify: skipped (no WARN/FAIL, NOTIFY_ON=warn)"; return 0; fi ;;
+  esac
+  if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+    echo "sentil: --notify needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in $CONFIG_FILE" >&2
+    return 0
+  fi
+  has curl || { echo "sentil: --notify needs curl" >&2; return 0; }
+
+  if [ "$FAIL" -gt 0 ]; then icon="🔴"; elif [ "$WARN" -gt 0 ]; then icon="🟡"; else icon="🟢"; fi
+  {
+    printf '🫵 Sentil: %s\n' "$HOST"
+    printf '%s PASS %d | WARN %d | FAIL %d | Score %d/100\n\n' "$icon" "$PASS" "$WARN" "$FAIL" "$SCORE"
+    grep '^FAIL|' "$TMPD/findings" | head -10 | awk -F'|' '{print "🔴 [" $2 "] " $3}'
+    grep '^WARN|' "$TMPD/findings" | head -10 | awk -F'|' '{print "🟡 [" $2 "] " $3}'
+    shown=$(( (FAIL > 10 ? 10 : FAIL) + (WARN > 10 ? 10 : WARN) ))
+    rest=$(( FAIL + WARN - shown ))
+    [ "$rest" -gt 0 ] && printf '... and %d more. Run: sudo sentil scan\n' "$rest"
+  } | cut -c1-300 | head -c 3800 > "$TMPD/msg"
+
+  # Token goes through curl's stdin config, so it never shows in `ps`.
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" |
+    curl -sS -m 15 -K - --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+      --data-urlencode "text@$TMPD/msg" -o "$TMPD/tg" 2>"$TMPD/tgerr"
+  if grep -q '"ok":true' "$TMPD/tg" 2>/dev/null; then
+    echo "Notify: sent to Telegram"
+  else
+    echo "sentil: Telegram notification failed: $(sed 's/.*"description":"\([^"]*\)".*/\1/' "$TMPD/tg" 2>/dev/null)$(cat "$TMPD/tgerr" 2>/dev/null)" >&2
+  fi
+}
+
+run_module() {
+  case "$1" in
+    system) check_system ;;      updates) check_updates ;;
+    users) check_users ;;        ssh) check_ssh ;;
+    firewall) check_firewall ;;  ports) check_ports ;;
+    containers) check_containers ;; bruteforce) check_bruteforce ;;
+    files) check_files ;;        secrets) check_secrets ;;
+    web) check_web_tls ;;        kernel) check_kernel ;;
+    macos) check_macos ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+main() {
+  setup_colors
+  printf '%sSentil %s%s - %s - %s\n' "$BD" "$SENTIL_VERSION" "$N" "$HOST" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  if [ "$QUIET" = 0 ]; then
+    echo "Read-only audit. Allowed public TCP ports: $ALLOWED_PORTS"
+    [ "$SELECTED" = "$ALL_MODULES" ] || echo "Modules:$SELECTED"
+  fi
+
+  for m in $SELECTED; do run_module "$m"; done
+  summary
+  notify
+
+  if [ "$FAIL" -gt 0 ]; then return 2; fi
+  if [ "$WARN" -gt 0 ]; then return 1; fi
+  return 0
+}
+
+if [ -n "$REPORT" ]; then
+  COLOR=0
+  { main; echo $? > "$TMPD/rc"; } 2>&1 | tee "$REPORT"
+  rc=$(cat "$TMPD/rc" 2>/dev/null || echo 0)
+  echo "Report saved to: $REPORT"
+  exit "$rc"
+else
+  main
+  exit $?
+fi

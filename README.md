@@ -1,0 +1,129 @@
+# 🫵 Sentil
+
+> Nyentil server lo sebelum dibobol.
+
+**Sentil** adalah CLI audit keamanan server yang ringan, **read-only**, dan tanpa dependency.
+Satu file POSIX shell yang jalan di Linux (Ubuntu, Debian, RHEL, Alpine, dll), macOS, dan BSD.
+Untuk Windows / Windows Server tersedia `sentil.ps1`.
+
+- 🔒 **Read-only**: tidak mengubah apa pun di server
+- 🙈 **Tidak menampilkan secret**: hanya path dan permission, tidak pernah isi `.env`, key, atau password
+- 📦 **Zero dependency**: cukup `sh`. Tidak perlu install Python, Go, atau Node
+- 🤖 **Siap cron**: mode `--quiet`, exit code 0/1/2, dan notifikasi Telegram
+
+## Install
+
+Dari repo (disarankan untuk repo private):
+
+```bash
+git clone https://github.com/Sentuh-Console/sentil.git
+cd sentil
+sudo sh install.sh            # install CLI + config
+sudo sh install.sh --cron     # + scan harian otomatis jam 07:17
+```
+
+Dari GitHub langsung (kalau repo public):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sentuh-Console/sentil/main/install.sh | sudo sh
+```
+
+Tanpa install, cukup copy satu file:
+
+```bash
+scp sentil user@server:~ && ssh user@server 'sudo sh ~/sentil scan'
+```
+
+## Pemakaian
+
+```bash
+sudo sentil scan                          # audit lengkap
+sudo sentil scan ssh ports firewall       # modul tertentu saja
+sudo sentil scan -p 22,80,443,6001        # port publik yang memang diizinkan
+sudo sentil scan -o audit-$(hostname).txt # simpan laporan
+sudo sentil scan --quick --quiet --notify # mode cron: hanya WARN/FAIL + kirim Telegram
+sentil list                               # daftar modul
+sentil version
+```
+
+Contoh output:
+
+```
+== Listening ports ==
+[WARN] TCP 6001 (php) public on all interfaces: not in allowed list
+       -> If intended add it with -p; otherwise bind to 127.0.0.1 or firewall it
+[PASS] TCP 443 (nginx) public on all interfaces: in allowed list
+
+== Summary ==
+PASS 24   WARN 6   FAIL 1   Score: 87/100
+```
+
+> Jalankan dengan `sudo`. Tanpa root, beberapa cek (sshd, ufw, Docker, sertifikat) dilewati.
+
+## Modul
+
+| Modul | Yang dicek |
+|---|---|
+| `system` | Info host, akses root, reboot tertunda |
+| `updates` | Update (security) yang tertunda, auto-update |
+| `users` | UID 0 selain root, password kosong, sudo NOPASSWD, grup docker |
+| `ssh` | PermitRootLogin, PasswordAuthentication, MaxAuthTries, permission `authorized_keys` |
+| `firewall` | ufw / firewalld / iptables / nftables / pf |
+| `ports` | Service yang listen di interface publik (DB/Redis/dll = FAIL) |
+| `containers` | Port Docker/Podman di `0.0.0.0`, `--privileged`, mount `docker.sock` |
+| `bruteforce` | fail2ban / CrowdSec / sshguard |
+| `files` | Permission `/etc/shadow`, `/etc/sudoers`, file world-writable |
+| `secrets` | `.env` & private key yang bisa dibaca semua user, `.git`/backup di web root |
+| `web` | nginx/apache (server_tokens, TLS lama, autoindex), expiry sertifikat & auto-renew |
+| `kernel` | sysctl hardening, sinkronisasi NTP, auditd |
+| `macos` | SIP, Gatekeeper, FileVault |
+
+## Konfigurasi
+
+File: `/etc/sentil/sentil.conf` (dibuat oleh `install.sh` dengan mode 600).
+File ini di-*parse*, tidak pernah dieksekusi. Lihat `sentil.conf.example`.
+
+```ini
+ALLOWED_PORTS=22,80,443
+TELEGRAM_BOT_TOKEN=<token dari @BotFather>
+TELEGRAM_CHAT_ID=<chat id / group id>
+NOTIFY_ON=fail        # fail | warn | always
+```
+
+Flag CLI selalu menimpa nilai di config. Pakai `-c FILE` atau env `SENTIL_CONFIG` untuk lokasi lain.
+
+## Exit code
+
+| Code | Arti |
+|---|---|
+| `0` | Semua PASS |
+| `1` | Ada WARN |
+| `2` | Ada FAIL |
+| `3` | Salah pemakaian / OS tidak didukung |
+
+## Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\sentil.ps1 -AllowPorts 80,443 -Output report.txt
+```
+
+Cek: Windows Update, Defender, firewall profile, akun (Guest, Administrator, password policy),
+RDP/NLA, OpenSSH, SMBv1/signing, port publik, UAC, WDigest, LSA protection, BitLocker, sertifikat.
+
+## Development
+
+```bash
+make lint   # shellcheck + syntax check
+make test   # quick scan lokal
+```
+
+Setiap cek memakai helper `ok`, `warn`, `bad`, dan `info`. Untuk menambah modul:
+1. Buat fungsi `check_<nama>()` di `sentil`
+2. Tambahkan namanya ke `ALL_MODULES`, `module_desc()`, dan `run_module()`
+
+## Roadmap
+
+- [ ] Output JSON (`--json`) untuk dashboard / S2H
+- [ ] Notifikasi Slack / Discord / webhook
+- [ ] `sentil fix`: perbaikan otomatis dengan konfirmasi per langkah
+- [ ] Cek dari luar (port scan eksternal)

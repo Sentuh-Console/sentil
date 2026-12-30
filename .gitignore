@@ -1,0 +1,6 @@
+# Reports and local config may contain host details or tokens
+*.report.txt
+audit-*.txt
+reports/
+sentil.conf
+.DS_Store

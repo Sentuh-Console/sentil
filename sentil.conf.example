@@ -1,0 +1,16 @@
+# Sentil config - /etc/sentil/sentil.conf
+# Format: KEY=value (one per line). This file is parsed, never executed.
+# Keep it mode 600 when it contains the bot token: sudo chmod 600 /etc/sentil/sentil.conf
+
+# Public TCP ports that are expected to be open on this server
+ALLOWED_PORTS=22,80,443
+
+# Telegram notification for `sentil scan --notify`
+# 1. Create a bot with @BotFather and copy its token
+# 2. Send a message to the bot (or add it to a group), then get chat_id from:
+#    https://api.telegram.org/bot<TOKEN>/getUpdates
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+
+# When to send: fail (only FAIL found) | warn (WARN or FAIL) | always
+NOTIFY_ON=fail
