@@ -36,7 +36,11 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-SRC_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "")
+# Use local files only when run as a file from a clone (not via `curl | sh`)
+SRC_DIR=""
+case "$0" in
+  *install.sh) SRC_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "") ;;
+esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
